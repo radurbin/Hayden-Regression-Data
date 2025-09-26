@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>NFL Players → Excel (with pasted opponent ranks)</title>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; }
+    textarea { width: 100%; height: 160px; font-family: monospace; }
+    button { margin-right: 8px; }
+    .small { font-size: 0.9rem; color: #555; }
+    pre { background:#f8f8f8; padding:10px; border:1px solid #eee; max-height:240px; overflow:auto;}
+    img.screenshot { max-width: 100%; border: 1px solid #ccc; margin-top: 5px; }
+  </style>
+</head>
+<body>
+  <h2>NFL Players → Excel (with Opponent Pass & Rush Rank via pasted table)</h2>
+
+  <p class="small">
+    Use these sources to get rankings:<br/>
+    <a href="https://www.teamrankings.com/nfl/stat/opponent-passing-yards-per-game" target="_blank">Opponent Pass Rank</a> |
+    <a href="https://www.teamrankings.com/nfl/stat/opponent-rushing-yards-per-game" target="_blank">Opponent Rushing Rank</a>
+  </p>
+  <p class="small">Copy the tables like this:</p>
+  <img class="screenshot" src="screenshot-placeholder.png" alt="Example screenshot showing how to copy the table from TeamRankings">
+
+  <p class="small">Paste the Opponent Pass Rank table:</p>
+  <textarea id="passRankInput" placeholder="Paste Pass Rank table here"></textarea>
+
+  <p class="small">Paste the Opponent Rush Rank table:</p>
+  <textarea id="rushRankInput" placeholder="Paste Rush Rank table here"></textarea>
+
+  <div style="margin:8px 0;">
+    <button id="parseBtn">Parse Rankings</button>
+    <span id="parseStatus" class="small"></span>
+  </div>
+
+  <hr/>
+
+  <div style="margin:8px 0;">
+    <button id="prepareBtn">Prepare Data (fetch players & stats)</button>
+    <button id="exportStatsBtn" disabled>Export Player Stats Excel</button>
+    <button id="exportOppBtn" disabled>Fetch and Export Opponent Stats Excel</button>
+    <span id="status" class="small">Not started</span>
+  </div>
+
+  <p class="small">How it works: paste → parse → prepare → export. Preparing will fetch ESPN & Sleeper data and build rows; Export saves the XLSX files.</p>
+
+  <pre id="log"></pre>
+
+  <script>
+    var globalCurrentWeek;
+    const abbrToPasteName = {
+      "ARI":"Arizona","ATL":"Atlanta","BAL":"Baltimore","BUF":"Buffalo","CAR":"Carolina","CHI":"Chicago",
+      "CIN":"Cincinnati","CLE":"Cleveland","DAL":"Dallas","DEN":"Denver","DET":"Detroit","GB":"Green Bay",
+      "HOU":"Houston","IND":"Indianapolis","JAX":"Jacksonville","KC":"Kansas City","LV":"Las Vegas",
+      "LAC":"LA Chargers","LAR":"LA Rams","MIA":"Miami","MIN":"Minnesota","NE":"New England","NO":"New Orleans",
+      "NYG":"NY Giants","NYJ":"NY Jets","PHI":"Philadelphia","PIT":"Pittsburgh","SF":"San Francisco",
+      "SEA":"Seattle","TB":"Tampa Bay","TEN":"Tennessee","WSH":"Washington"
+    };
+
+    const ESPN_API="https://sports.core.api.espn.com/v3/sports/football/nfl/athletes?limit=20000";
+    const SLEEPER_PLAYERS_API="https://api.sleeper.app/v1/players/nfl";
+    const SLEEPER_STATE_API="https://api.sleeper.app/v1/state/nfl";
+
+    const logEl=document.getElementById("log");
+    const statusEl=document.getElementById("status");
+    const parseStatusEl=document.getElementById("parseStatus");
+    let passDefRanks={}, rushDefRanks={}, excelData=[], opponentData=[];
+
+    function writeLog(...args){ console.log(...args); logEl.textContent+=args.join(" ")+"\n"; logEl.scrollTop=logEl.scrollHeight; }
+    function normalizeTeamKey(s){ if(!s) return ""; return s.toString().toLowerCase().replace(/[^a-z0-9]/g,""); }
+
+    function parseRanksFromText(text){
+      const lines=text.split(/\r?\n/);
+      const ranks={};
+      for(let rawLine of lines){
+        const line=rawLine.trim(); if(!line) continue;
+        const startsWithNumber=/^\d+/.test(line); if(!startsWithNumber) continue;
+        let parts=null;
+        if(line.includes("\t")) parts=line.split(/\t+/).map(s=>s.trim()).filter(Boolean);
+        else{ parts=line.split(/\s{2,}/).map(s=>s.trim()).filter(Boolean); if(parts.length<2) parts=line.split(/\s+/).map(s=>s.trim()).filter(Boolean);}
+        if(!parts||parts.length<2) continue;
+        const rank=parseInt(parts[0].replace(/\D/g,""),10);
+        const team=parts[1]; if(!isFinite(rank)||!team) continue;
+        ranks[normalizeTeamKey(team)]=rank;
+      }
+      return ranks;
+    }
+
+    
+    document.getElementById("parseBtn").onclick = () => {
+      const passText = document.getElementById("passRankInput").value;
+      const rushText = document.getElementById("rushRankInput").value;
+
+      if (!passText.trim() && !rushText.trim()) {
+        parseStatusEl.textContent = "Paste at least one table first.";
+        return;
+      }
+
+      if (passText.trim()) {
+        passDefRanks = parseRanksFromText(passText);
+      }
+      if (rushText.trim()) {
+        rushDefRanks = parseRanksFromText(rushText);
+      }
+
+      parseStatusEl.textContent = `Parsed ${Object.keys(passDefRanks).length} pass ranks and ${Object.keys(rushDefRanks).length} rush ranks.`;
+      writeLog("Parsed Pass Ranks:", JSON.stringify(passDefRanks, null, 2));
+      writeLog("Parsed Rush Ranks:", JSON.stringify(rushDefRanks, null, 2));
+    };
+
+    document.getElementById("prepareBtn").onclick=async()=>{
+      if(!passDefRanks||Object.keys(passDefRanks).length===0){
+        if(!confirm("No rankings parsed. Continue without OpponentRank?")) return;
+      }
+      document.getElementById("prepareBtn").disabled=true;
+      document.getElementById("parseBtn").disabled=true;
+      document.getElementById("exportStatsBtn").disabled=true;
+      document.getElementById("exportOppBtn").disabled=true;
+      statusEl.textContent="Preparing data (this may take a few minutes)...";
+      logEl.textContent="";
+
+      try{
+        excelData=[];
+        opponentData=[];
+        writeLog("Fetching current week from Sleeper...");
+        const stateRes=await fetch(SLEEPER_STATE_API);
+        if(!stateRes.ok) throw new Error("Failed to fetch sleeper state");
+        const stateData=await stateRes.json();
+        const currentWeek=stateData.week;
+        globalCurrentWeek=currentWeek;
+        writeLog("Current week:", currentWeek);
+
+        writeLog("Fetching ESPN & Sleeper player lists...");
+        const [espnRes,sleeperRes]=await Promise.all([fetch(ESPN_API),fetch(SLEEPER_PLAYERS_API)]);
+        if(!espnRes.ok||!sleeperRes.ok) throw new Error("Failed to fetch player lists");
+        const espnData=await espnRes.json();
+        const sleeperData=await sleeperRes.json();
+        const activeEspnPlayers=espnData.items.filter(p=>p.active);
+
+        writeLog("Matching players between ESPN and Sleeper (with name fallback)...");
+        const matchedPlayers=activeEspnPlayers.map(player=>{
+          let match=Object.values(sleeperData).find(p=>p.espn_id==player.id);
+          if (!match) {
+            // 🔴 HARD-CODED MARVIN HARRISON FIX
+            if (player.fullName === "Marvin Harrison Jr.") {
+              match = Object.values(sleeperData).find(p => p.full_name === "Marvin Harrison");
+            }
+            if (player.fullName === "Kenneth Walker III") {
+              match = Object.values(sleeperData).find(p => p.full_name === "Kenneth Walker" && p.player_id == 8151);
+            }
+            if (!match) {
+              match=Object.values(sleeperData).find(p=>p.espn_id==null&&p.full_name===player.fullName);
+            }
+            if(match){
+              const depth=match.depth_chart_order;
+              if(!["QB","RB","WR","TE"].includes(match.position)||depth===null||depth===undefined||(match.position==="QB"&&depth>=2)||(["RB","WR","TE"].includes(match.position)&&depth>=4)) match=null;
+            }
+          }
+          if(match&&["QB","RB","WR","TE"].includes(match.position)){
+            const depth=match.depth_chart_order;
+            if(depth===null||depth===undefined) return null;
+            if(match.position==="QB"&&depth>=2) return null;
+            if(["RB","WR","TE"].includes(match.position)&&depth>=4) return null;
+            return {
+              name:player.fullName,
+              espn_id:player.id,
+              position:match.position,
+              age:match.age||"N/A",
+              height:match.height||"N/A",
+              depth_chart_order:depth,
+              team:match.team||"N/A"
+            };
+          }
+          return null;
+        }).filter(Boolean);
+
+        writeLog("Matched players count:",matchedPlayers.length);
+        statusEl.textContent=`Matched players: ${matchedPlayers.length}. Fetching event logs...`;
+
+        const gameInfoCache={}, oddsCache={};
+
+        async function fetchGameInfo(gameId){ if(!gameId) return null; if(gameInfoCache[gameId]) return gameInfoCache[gameId]; try{ const res=await fetch(`https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/events/${gameId}?lang=en&region=us`); if(!res.ok) throw new Error("game info fetch failed"); const data=await res.json(); gameInfoCache[gameId]=data; return data;}catch(e){writeLog("Warning: failed to fetch game info for",gameId,e.message); gameInfoCache[gameId]=null; return null;} }
+        async function fetchOdds(gameId){ if(!gameId) return null; if(oddsCache[gameId]) return oddsCache[gameId]; try{ const res=await fetch(`https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/events/${gameId}/competitions/${gameId}/odds`); if(!res.ok) throw new Error("odds fetch failed"); const data=await res.json(); oddsCache[gameId]=data; return data;}catch(e){writeLog("Warning: failed to fetch odds for",gameId,e.message); oddsCache[gameId]=null; return null;} }
+
+        for(const player of matchedPlayers){
+          writeLog("Processing player:",player.name,player.team);
+          try{
+            const eventLogRes=await fetch(`https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2025/athletes/${player.espn_id}/eventlog`);
+            if(!eventLogRes.ok){ writeLog("  eventlog fetch failed for",player.name); continue; }
+            const eventLogData=await eventLogRes.json();
+            const eventsToShow=(eventLogData.events&&eventLogData.events.items)?eventLogData.events.items.slice(0,currentWeek-1):[];
+
+            for(let weekIndex=0;weekIndex<eventsToShow.length;weekIndex++){
+              const event=eventsToShow[weekIndex];
+              const statRef=event.statistics?.["$ref"];
+              if(!statRef) continue;
+              try{
+                const statsRes=await fetch(statRef);
+                if(!statsRes.ok){ writeLog("   stats fetch failed for",player.name,"week",weekIndex+1); continue; }
+                const statsData=await statsRes.json();
+                const m=statRef.match(/events\/(\d+)\/competitions/);
+                const gameId=m?m[1]:null;
+
+                let homeGame=0, overUnder=null, opponentPassRank=null, opponentRushRank=null;
+
+                if(gameId){
+                  const gameData=await fetchGameInfo(gameId);
+                  const oddsData=await fetchOdds(gameId);
+                  const shortName=(gameData&&gameData.shortName)?gameData.shortName:"";
+                  let awayAbbr=null, homeAbbr=null;
+                  if(shortName&&shortName.includes("@")){
+                    const parts=shortName.split("@").map(s=>s.trim());
+                    if(parts.length===2){ awayAbbr=parts[0]; homeAbbr=parts[1]; }
+                  } else if(gameData&&gameData.competitions&&gameData.competitions.items&&gameData.competitions.items[0]){
+                    try{ const comps=gameData.competitions.items[0].competitors||[]; if(comps.length===2){ const homeC=comps.find(c=>c.homeAway==="home"); const awayC=comps.find(c=>c.homeAway==="away"); homeAbbr=homeC?.abbreviation||null; awayAbbr=awayC?.abbreviation||null; } }catch(err){}
+                  }
+                  if(awayAbbr) awayAbbr=awayAbbr.toUpperCase();
+                  if(homeAbbr) homeAbbr=homeAbbr.toUpperCase();
+                  if(player.team&&homeAbbr) homeGame=(player.team.toUpperCase()===homeAbbr)?1:0;
+                  let opponentAbbr=(homeGame===1)?awayAbbr:homeAbbr;
+
+                  // ---- HARD-CODE FIX FOR WEEK 1 NEUTRAL GAME: Chargers vs Chiefs ----
+                  if ( (player.team === "LAC" && weekIndex + 1 === 1) || 
+                      (player.team === "KC"  && weekIndex + 1 === 1) ) {
+                    // Assign opponent manually
+                    opponentAbbr = (player.team === "LAC") ? "KC" : "LAC";
+                    writeLog("Hard-coded opponentAbbr for Week 1 Chargers/Chiefs neutral game:", player.name, "team:", player.team, "opponentAbbr:", opponentAbbr);
+                  }
+                  // ---- HARD-CODE FIX FOR WEEK 4 NEUTRAL GAME: Vikings vs Steelers ----
+                  if ((player.team === "MIN" && weekIndex + 1 === 4) || 
+                      (player.team === "PIT" && weekIndex + 1 === 4)) {
+                    opponentAbbr = (player.team === "MIN") ? "PIT" : "MIN";
+                    writeLog("Hard-coded opponentAbbr for Week 4 Vikings/Steelers neutral game:", player.name, "team:", player.team, "opponentAbbr:", opponentAbbr);
+                  }
+
+                  writeLog(`  Player ${player.name} week ${weekIndex+1} opponentAbbr: ${opponentAbbr}, homeGame: ${homeGame}`);
+
+                  if(opponentAbbr){
+                    const pasteName=abbrToPasteName[opponentAbbr]||abbrToPasteName[opponentAbbr.toUpperCase()];
+                    let normalized;
+                    if(pasteName){
+                      normalized=normalizeTeamKey(pasteName);
+                      opponentPassRank=passDefRanks[normalized]||null;
+                      opponentRushRank=rushDefRanks[normalized]||null;
+                    } else {
+                      normalized=normalizeTeamKey(opponentAbbr);
+                      opponentPassRank=passDefRanks[normalized]||null;
+                      opponentRushRank=rushDefRanks[normalized]||null;
+                    }
+                    writeLog(`    Mapped ranks: Pass ${opponentPassRank}, Rush ${opponentRushRank}`);
+                  }
+
+                  overUnder=oddsData?.items?.[0]?.overUnder??null;
+                }
+
+                const row={
+                  Name:player.name, Team:player.team, Position:player.position, Age:player.age,
+                  Height:player.height, DepthChartOrder:player.depth_chart_order, Week:weekIndex+1,
+                  Home_Game:homeGame, Over_Under:overUnder, OpponentPassRank:opponentPassRank,
+                  OpponentRushRank:opponentRushRank
+                };
+
+                const flatStats={};
+                (statsData.splits&&statsData.splits.categories||[]).forEach(split=>{ (split.stats||[]).forEach(stat=>{ flatStats[stat.displayName]=stat.displayValue; row[stat.displayName]=stat.displayValue; }); });
+
+                function calculateFantasyPoints(stats, position){
+                  let fp=0;
+                  const passingYards=parseFloat(stats["Passing Yards"])||0;
+                  const passingTDs=parseFloat(stats["Passing Touchdowns"])||0;
+                  const pass2PT=parseFloat(stats["Passing 2PT Conversions"])||0;
+                  const interceptions=parseFloat(stats["Interceptions"])||0;
+                  fp+=passingYards*0.04+passingTDs*4+pass2PT*2-interceptions*2;
+                  const rushingYards=parseFloat(stats["Rushing Yards"])||0;
+                  const rushingTDs=parseFloat(stats["Rushing Touchdowns"])||0;
+                  const rush2PT=parseFloat(stats["Rushing 2PT Conversions"])||0;
+                  fp+=rushingYards*0.1+rushingTDs*6+rush2PT*2;
+                  const fumbles=parseFloat(stats["Fumbles"])||0;
+                  const fumblesLost=parseFloat(stats["Fumbles Lost"])||0;
+                  fp-=fumbles+fumblesLost;
+                  const receptions=parseFloat(stats["Receptions"])||0;
+                  const receivingYards=parseFloat(stats["Receiving Yards"])||0;
+                  const receivingTDs=parseFloat(stats["Receiving Touchdowns"])||0;
+                  const rec2PT=parseFloat(stats["Receiving 2PT Conversions"])||0;
+                  fp+=receptions+(position==="TE"?0.5*receptions:0)+receivingYards*0.1+receivingTDs*6+rec2PT*2;
+                  return fp;
+                }
+
+                row["FantasyPoints"]=calculateFantasyPoints(flatStats,player.position);
+                excelData.push(row);
+
+              }catch(statErr){writeLog("   Error fetching stats for",player.name,"week",weekIndex+1,statErr.message||statErr);}
+            }
+          }catch(err){writeLog("  Failed to process player",player.name,err.message||err);}
+        }
+
+        writeLog("Preparation complete. Rows:",excelData.length);
+        statusEl.textContent=`Prepared ${excelData.length} rows. You can now export.`;
+        document.getElementById("exportStatsBtn").disabled=false;
+        document.getElementById("exportOppBtn").disabled=false;
+
+      }catch(err){writeLog("Fatal error during preparation:",err.message||err); statusEl.textContent="Error during preparation: "+(err.message||err);}
+      finally{ document.getElementById("prepareBtn").disabled=false; document.getElementById("parseBtn").disabled=false; }
+    };
+
+    document.getElementById("exportStatsBtn").onclick=()=>{
+      if(!excelData||excelData.length===0){ alert("No data prepared. Click Prepare Data first."); return; }
+      const ws=XLSX.utils.json_to_sheet(excelData);
+      const wb=XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb,ws,"NFL_Player_Stats");
+      XLSX.writeFile(wb,"NFL_Player_Stats.xlsx");
+    };
+
+    const teamCache={}, teamEventsCache={}, gameCache={}, oddsCache={};
+
+async function getTeamData(teamId){
+  if(teamCache[teamId]) return teamCache[teamId];
+  try{
+    const res=await fetch(`http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2025/teams/${teamId}?lang=en&region=us`);
+    if(!res.ok) throw new Error("Team fetch failed");
+    const data=await res.json();
+    teamCache[teamId]=data;
+    return data;
+  }catch(e){ writeLog("Team fetch error",teamId,e.message); teamCache[teamId]=null; return null; }
+}
+
+async function getTeamEvents(teamId){
+  if(teamEventsCache[teamId]) return teamEventsCache[teamId];
+  const teamData=await getTeamData(teamId);
+  if(!teamData||!teamData.events||!teamData.events["$ref"]) return null;
+  try{
+    const res=await fetch(teamData.events["$ref"]);
+    if(!res.ok) throw new Error("Team events fetch failed");
+    const data=await res.json();
+    teamEventsCache[teamId]=data;
+    return data;
+  }catch(e){ writeLog("Team events fetch error",teamId,e.message); teamEventsCache[teamId]=null; return null; }
+}
+
+    async function getOpponentData(teamAbbr){
+          const teamIdMap={
+            "ARI":22,"ATL":1,"BAL":33,"BUF":2,"CAR":29,"CHI":3,"CIN":4,"CLE":5,"DAL":6,"DEN":7,"DET":8,"GB":9,
+            "HOU":34,"IND":11,"JAX":30,"KC":12,"LV":13,"LAC":24,"LAR":14,"MIA":15,"MIN":16,"NE":17,"NO":18,
+            "NYG":19,"NYJ":20,"PHI":21,"PIT":23,"SF":25,"SEA":26,"TB":27,"TEN":10,"WSH":28
+          };
+          const teamId=teamIdMap[teamAbbr.toUpperCase()];
+          if(!teamId) return null;
+          const events=await getTeamEvents(teamId);
+          if(!events||!events.items) return null;
+          const gameIndex=2+globalCurrentWeek;
+          const gameItem=events.items[gameIndex];
+          if(!gameItem||!gameItem["$ref"]) return null;
+          if(gameCache[gameItem["$ref"]]) return gameCache[gameItem["$ref"]];
+          try{
+            const res=await fetch(gameItem["$ref"]);
+            if(!res.ok) throw new Error("Game fetch failed");
+            const data=await res.json();
+            gameCache[gameItem["$ref"]]=data;
+            return data;
+          }catch(e){ writeLog("Opponent game fetch error",teamAbbr,e.message); gameCache[gameItem["$ref"]]=null; return null; }
+        }
+
+        async function getOddsData(gameId){
+          if(oddsCache[gameId]) return oddsCache[gameId];
+          try{
+            const res=await fetch(`https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/events/${gameId}/competitions/${gameId}/odds`);
+            if(!res.ok) throw new Error("Odds fetch failed");
+            const data=await res.json();
+            oddsCache[gameId]=data;
+            writeLog("Added Data for gameId", data, gameId)
+            return data;
+          }catch(e){ writeLog("Odds fetch error",gameId,e.message); oddsCache[gameId]=null; return null; }
+        }
+
+
+        async function fetchAllOpponentData(teamAbbrArray) {
+  const results = {};
+  
+  for (const abbr of teamAbbrArray) {
+    const data = await getOpponentData(abbr);
+    if (!data) {
+      results[abbr.toUpperCase()] = { Team: abbr };
+      continue;
+    }
+
+    // Determine opponent and home/away
+    const shortName = data.shortName || "";
+    let awayAbbr = null, homeAbbr = null;
+    if (shortName.includes("@")) {
+      const parts = shortName.split("@").map(s => s.trim());
+      if (parts.length === 2) { awayAbbr = parts[0]; homeAbbr = parts[1]; }
+    } else if (data.competitions && data.competitions.items && data.competitions.items[0]) {
+      const comps = data.competitions.items[0].competitors || [];
+      if (comps.length === 2) {
+        const homeC = comps.find(c => c.homeAway === "home");
+        const awayC = comps.find(c => c.homeAway === "away");
+        homeAbbr = homeC?.abbreviation;
+        awayAbbr = awayC?.abbreviation;
+      }
+    }
+
+    let isHome = null;
+    let opponent = null;
+    // HARD-CODE
+    if ((abbr.toUpperCase() === "MIN" && globalCurrentWeek === 4) || 
+      (abbr.toUpperCase() === "PIT" && globalCurrentWeek === 4)) {
+      opponent = (abbr.toUpperCase() === "MIN") ? "PIT" : "MIN";
+    }
+    if (abbr.toUpperCase() === homeAbbr) { isHome = true; opponent = awayAbbr; }
+    else if (abbr.toUpperCase() === awayAbbr) { isHome = false; opponent = homeAbbr; }
+
+    // Fetch odds
+    const gameId = data.id;
+    const oddsData = await getOddsData(gameId);
+    const overUnder = oddsData?.items?.[0]?.overUnder ?? null;
+
+    const normOpp = abbrToPasteName[opponent] || opponent;
+    const normalizedKey = normalizeTeamKey(normOpp);
+    const opponentPassRank = passDefRanks[normalizedKey] ?? null;
+    const opponentRushRank = rushDefRanks[normalizedKey] ?? null;
+
+    results[abbr.toUpperCase()] = {
+      Team: abbr,
+      Opponent: opponent,
+      Home: isHome ? "Yes" : "No",
+      OverUnder: overUnder,
+      OpponentPassRank: opponentPassRank,
+      OpponentRushRank: opponentRushRank
+    };
+    console.log(results[abbr.toUpperCase()]);
+  }
+
+  return results;
+}
+
+document.getElementById("exportOppBtn").onclick = async () => {
+  // All 32 teams
+  let teamAbbrs = Object.keys(abbrToPasteName);
+
+  // force rename WAS → WSH
+  teamAbbrs = teamAbbrs.map(abbr => (abbr === "WAS" ? "WSH" : abbr));
+  // Get opponent data for every team this week
+  const opponentDataByTeam = await fetchAllOpponentData(teamAbbrs);
+  console.log(opponentDataByTeam);
+
+  // Build rows for players + opponent info
+  const mergedData = Object.values(
+    excelData.reduce((acc, player) => {
+      // normalize WAS → WSH
+      const team = player.Team === "WAS" ? "WSH" : player.Team;
+
+      // only keep the first entry we encounter for each player name
+      if (!acc[player.Name]) {
+        const oppInfo = opponentDataByTeam[team] || {};
+        acc[player.Name] = {
+          Name: player.Name,
+          Team: team,
+          Position: player.Position,
+          Home: (oppInfo.Home?.toLowerCase() === "yes" ? 1 : 0),
+          Opponent: oppInfo.Opponent ?? "",
+          OverUnder: oppInfo.OverUnder ?? "",
+          OpponentPassRank: oppInfo.OpponentPassRank ?? "",
+          OpponentRushRank: oppInfo.OpponentRushRank ?? ""
+        };
+      }
+      return acc;
+    }, {})
+  );
+
+  const ws = XLSX.utils.json_to_sheet(mergedData);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "NFL_Player_OpponentStats");
+  XLSX.writeFile(wb, "NFL_Player_OpponentStats.xlsx");
+};
+
+
+
+  </script>
+</body>
+</html>
